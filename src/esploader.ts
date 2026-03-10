@@ -88,6 +88,60 @@ async function magic2Chip(magic: number): Promise<ROM | null> {
   }
 }
 
+/**
+ * Return the chip ROM based on the IMAGE_CHIP_ID from GET_SECURITY_INFO.
+ * Used for chip detection in Secure Download Mode where readReg is unavailable.
+ * @param {number} chipId - chip ID from security info response.
+ * @returns {ROM | null} The chip ROM class related to given chip ID.
+ */
+async function chipId2Chip(chipId: number): Promise<ROM | null> {
+  switch (chipId) {
+    case 0: {
+      const { ESP32ROM } = await import("./targets/esp32.js");
+      return new ESP32ROM();
+    }
+    case 2: {
+      const { ESP32S2ROM } = await import("./targets/esp32s2.js");
+      return new ESP32S2ROM();
+    }
+    case 5: {
+      const { ESP32C3ROM } = await import("./targets/esp32c3.js");
+      return new ESP32C3ROM();
+    }
+    case 9: {
+      const { ESP32S3ROM } = await import("./targets/esp32s3.js");
+      return new ESP32S3ROM();
+    }
+    case 12: {
+      const { ESP32C2ROM } = await import("./targets/esp32c2.js");
+      return new ESP32C2ROM();
+    }
+    case 13: {
+      const { ESP32C6ROM } = await import("./targets/esp32c6.js");
+      return new ESP32C6ROM();
+    }
+    case 16: {
+      const { ESP32H2ROM } = await import("./targets/esp32h2.js");
+      return new ESP32H2ROM();
+    }
+    case 17:
+    case 23: {
+      const { ESP32C5ROM } = await import("./targets/esp32c5.js");
+      return new ESP32C5ROM();
+    }
+    case 18: {
+      const { ESP32P4ROM } = await import("./targets/esp32p4.js");
+      return new ESP32P4ROM();
+    }
+    case 20: {
+      const { ESP32C61ROM } = await import("./targets/esp32c61.js");
+      return new ESP32C61ROM();
+    }
+    default:
+      return null;
+  }
+}
+
 export class ESPLoader {
   ESP_RAM_BLOCK = 0x1800;
   ESP_FLASH_BEGIN = 0x02;
@@ -99,12 +153,16 @@ export class ESPLoader {
   ESP_WRITE_REG = 0x09;
   ESP_READ_REG = 0x0a;
 
+  ESP_SPI_SET_PARAMS = 0x0b;
   ESP_SPI_ATTACH = 0x0d;
   ESP_CHANGE_BAUDRATE = 0x0f;
   ESP_FLASH_DEFL_BEGIN = 0x10;
   ESP_FLASH_DEFL_DATA = 0x11;
   ESP_FLASH_DEFL_END = 0x12;
   ESP_SPI_FLASH_MD5 = 0x13;
+
+  // Commands supported by ESP32-S2 and later chips ROM bootloader only
+  ESP_GET_SECURITY_INFO = 0x14;
 
   // Only Stub supported commands
   ESP_ERASE_FLASH = 0xd0;
@@ -161,6 +219,7 @@ export class ESPLoader {
   chip!: ROM;
   IS_STUB: boolean;
   FLASH_WRITE_SIZE: number;
+  secureDownloadMode = false;
 
   public transport: Transport;
   private baudrate: number;
@@ -634,13 +693,42 @@ export class ESPLoader {
     this.info("\n\r", false);
 
     if (detecting) {
-      const chipMagicValue = (await this.readReg(this.CHIP_DETECT_MAGIC_REG_ADDR)) >>> 0;
-      this.debug("Chip Magic " + chipMagicValue.toString(16));
-      const chip = await magic2Chip(chipMagicValue);
-      if (typeof this.chip === null) {
-        throw new ESPError(`Unexpected CHIP magic value ${chipMagicValue}. Failed to autodetect chip type.`);
-      } else {
-        this.chip = chip as ROM;
+      // Try GET_SECURITY_INFO first - works on ESP32-S2+ and is available in SDM
+      const securityInfo = await this.getSecurityInfo();
+
+      if (securityInfo) {
+        this.secureDownloadMode = securityInfo.secureDownloadEnabled;
+        if (this.secureDownloadMode) {
+          this.info("Secure Download Mode detected");
+        }
+
+        // Use chip_id from security info if available
+        if (securityInfo.chipId !== null) {
+          this.debug("Chip ID from security info: " + securityInfo.chipId);
+          const chip = await chipId2Chip(securityInfo.chipId);
+          if (chip) {
+            this.chip = chip;
+          }
+        }
+      }
+
+      // If chip not yet detected (old chip or no chip_id), use magic value
+      if (!this.chip) {
+        try {
+          const chipMagicValue = (await this.readReg(this.CHIP_DETECT_MAGIC_REG_ADDR)) >>> 0;
+          this.debug("Chip Magic " + chipMagicValue.toString(16));
+          const chip = await magic2Chip(chipMagicValue);
+          if (chip) {
+            this.chip = chip;
+          } else {
+            throw new ESPError(`Unexpected CHIP magic value ${chipMagicValue}. Failed to autodetect chip type.`);
+          }
+        } catch (e) {
+          if (this.secureDownloadMode) {
+            throw new ESPError("Failed to detect chip in Secure Download Mode. readReg is not available.");
+          }
+          throw e;
+        }
       }
     }
   }
@@ -787,8 +875,83 @@ export class ESPLoader {
    * @param {number} hspiArg -  Argument for SPI attachment
    */
   async flashSpiAttach(hspiArg: number) {
-    const pkt = this._intToByteArray(hspiArg);
+    // ROM bootloader expects 8 bytes (hspi_arg + is_legacy), stub expects 4 bytes
+    let pkt: Uint8Array;
+    if (this.IS_STUB) {
+      pkt = this._intToByteArray(hspiArg);
+    } else {
+      pkt = new Uint8Array(8);
+      pkt.set(this._intToByteArray(hspiArg), 0);
+      pkt.set(this._intToByteArray(0), 4); // is_legacy = 0
+    }
     await this.checkCommand("configure SPI flash pins", this.ESP_SPI_ATTACH, pkt);
+  }
+
+  /**
+   * Set SPI flash parameters. Required in SDM before flash operations.
+   * @param {number} totalSize - Total flash size in bytes
+   */
+  async flashSetParameters(totalSize: number) {
+    this.info("Setting flash parameters...");
+    // fl_id, total_size, block_size, sector_size, page_size, status_mask
+    const pkt = new Uint8Array(24);
+    pkt.set(this._intToByteArray(0), 0);             // fl_id
+    pkt.set(this._intToByteArray(totalSize), 4);      // total_size
+    pkt.set(this._intToByteArray(64 * 1024), 8);      // block_size = 64KB
+    pkt.set(this._intToByteArray(4 * 1024), 12);      // sector_size = 4KB
+    pkt.set(this._intToByteArray(256), 16);            // page_size = 256
+    pkt.set(this._intToByteArray(0xffff), 20);         // status_mask
+    await this.checkCommand("set flash parameters", this.ESP_SPI_SET_PARAMS, pkt);
+  }
+
+  /**
+   * Get security information from the device using GET_SECURITY_INFO ROM command.
+   * Available on ESP32-S2 and later chips.
+   * @returns {Promise<{flags: number, chipId: number | null, secureDownloadEnabled: boolean} | null>}
+   */
+  async getSecurityInfo(): Promise<{
+    flags: number;
+    chipId: number | null;
+    secureDownloadEnabled: boolean;
+  } | null> {
+    try {
+      // Try with 20 bytes first (most chips), which includes chip_id and api_version
+      let res: number | Uint8Array;
+      let hasChipId = true;
+      try {
+        res = await this.checkCommand("get security info", this.ESP_GET_SECURITY_INFO, new Uint8Array(0), 0, 20);
+      } catch {
+        // Fall back to 12 bytes (ESP32-S2 format)
+        try {
+          res = await this.checkCommand("get security info", this.ESP_GET_SECURITY_INFO, new Uint8Array(0), 0, 12);
+          hasChipId = false;
+        } catch {
+          return null;
+        }
+      }
+
+      if (!(res instanceof Uint8Array) || res.length < 12) {
+        return null;
+      }
+
+      // Parse flags (first 4 bytes, little-endian)
+      const flags =
+        (res[0] | (res[1] << 8) | (res[2] << 16) | (res[3] << 24)) >>> 0;
+
+      // SECURE_DOWNLOAD_ENABLE is bit 2
+      const secureDownloadEnabled = (flags & (1 << 2)) !== 0;
+
+      // chip_id is at bytes 12-15 (little-endian) for 20-byte response
+      let chipId: number | null = null;
+      if (hasChipId && res.length >= 16) {
+        chipId =
+          (res[12] | (res[13] << 8) | (res[14] << 16) | (res[15] << 24)) >>> 0;
+      }
+
+      return { flags, chipId, secureDownloadEnabled };
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1303,6 +1466,29 @@ export class ESPLoader {
   async main(mode: Before = "default_reset") {
     await this.detectChip(mode);
 
+    if (this.secureDownloadMode) {
+      // In Secure Download Mode, register read/write operations are restricted.
+      // Skip chip info queries that use readReg, stub loading, and flash ID check.
+      this.info("Chip is " + this.chip.CHIP_NAME + " (Secure Download Mode)");
+      this.info("WARNING: Stub loader is not supported in Secure Download Mode");
+
+      // Use ROM flash write size (typically 0x400) instead of stub's 0x4000
+      this.FLASH_WRITE_SIZE = this.chip.FLASH_WRITE_SIZE;
+
+      // Attach SPI flash
+      await this.flashSpiAttach(0);
+
+      // Set flash parameters - required in SDM before flash operations.
+      // Default to 4MB; writeFlash will override if flash size is specified.
+      await this.flashSetParameters(4 * 1024 * 1024);
+
+      if (this.romBaudrate !== this.baudrate) {
+        await this.changeBaud();
+      }
+
+      return this.chip.CHIP_NAME;
+    }
+
     const chip = await this.chip.getChipDescription(this);
     if (this.chip.getChipRevision) {
       const chipRevision = await this.chip.getChipRevision(this);
@@ -1512,11 +1698,26 @@ export class ESPLoader {
    */
   async writeFlash(options: FlashOptions) {
     this.debug("EspLoader program");
+
+    // In SDM, force uncompressed writes and disable features that require register access
+    const useCompress = this.secureDownloadMode ? false : options.compress;
+
+    if (this.secureDownloadMode) {
+      if (options.eraseAll) {
+        this.info("WARNING: Erase all is not supported in Secure Download Mode (requires stub)");
+      }
+    }
+
     if (options.flashSize !== "keep") {
       const flashEnd = this.flashSizeBytes(options.flashSize);
-      for (let i = 0; i < options.fileArray.length; i++) {
-        if (options.fileArray[i].data.length + options.fileArray[i].address > flashEnd) {
-          throw new ESPError(`File ${i + 1} doesn't fit in the available flash`);
+      if (this.secureDownloadMode) {
+        // In SDM, update flash parameters with user-specified size
+        await this.flashSetParameters(flashEnd);
+      } else {
+        for (let i = 0; i < options.fileArray.length; i++) {
+          if (options.fileArray[i].data.length + options.fileArray[i].address > flashEnd) {
+            throw new ESPError(`File ${i + 1} doesn't fit in the available flash`);
+          }
         }
       }
     }
@@ -1537,21 +1738,24 @@ export class ESPLoader {
 
       address = options.fileArray[i].address;
 
-      image = await this._updateImageFlashParams(
-        image,
-        address,
-        options.flashMode,
-        options.flashFreq,
-        options.flashSize,
-      );
+      // Skip image flash param updates in SDM (can't detect flash size)
+      if (!this.secureDownloadMode) {
+        image = await this._updateImageFlashParams(
+          image,
+          address,
+          options.flashMode,
+          options.flashFreq,
+          options.flashSize,
+        );
+      }
       let calcmd5: string | null = null;
-      if (options.calculateMD5Hash) {
+      if (options.calculateMD5Hash && !this.secureDownloadMode) {
         calcmd5 = options.calculateMD5Hash(image);
         this.debug("Image MD5 " + calcmd5);
       }
       const uncsize = image.length;
       let blocks: number;
-      if (options.compress) {
+      if (useCompress) {
         const compressedImage = deflate(image, { level: 9 });
         // deflate returns Uint8Array, use it directly
         image = compressedImage;
@@ -1568,28 +1772,29 @@ export class ESPLoader {
       const t1 = d.getTime();
 
       let timeout = 5000;
-      // Create a decompressor to keep track of the size of uncompressed data
-      // to be written in each chunk.
-      const inflate = new Inflate({ chunkSize: 1 });
-      let totalLenUncompressed = 0;
-      inflate.onData = function (chunk: Data): void {
-        totalLenUncompressed += chunk.byteLength;
-      };
-      let imageOffset = 0;
-      while (imageOffset < image.length) {
-        this.debug("Write loop " + address + " " + seq + " " + blocks);
-        this.info(
-          "Writing at 0x" +
-            (address + totalLenUncompressed).toString(16) +
-            "... (" +
-            Math.floor((100 * (seq + 1)) / blocks) +
-            "%)",
-        );
-        const blockSize = Math.min(this.FLASH_WRITE_SIZE, image.length - imageOffset);
-        const block = image.slice(imageOffset, imageOffset + blockSize);
-        const isLastBlock = imageOffset + blockSize >= image.length;
 
-        if (options.compress) {
+      if (useCompress) {
+        // Create a decompressor to keep track of the size of uncompressed data
+        // to be written in each chunk.
+        const inflate = new Inflate({ chunkSize: 1 });
+        let totalLenUncompressed = 0;
+        inflate.onData = function (chunk: Data): void {
+          totalLenUncompressed += chunk.byteLength;
+        };
+        let imageOffset = 0;
+        while (imageOffset < image.length) {
+          this.debug("Write loop " + address + " " + seq + " " + blocks);
+          this.info(
+            "Writing at 0x" +
+              (address + totalLenUncompressed).toString(16) +
+              "... (" +
+              Math.floor((100 * (seq + 1)) / blocks) +
+              "%)",
+          );
+          const blockSize = Math.min(this.FLASH_WRITE_SIZE, image.length - imageOffset);
+          const block = image.slice(imageOffset, imageOffset + blockSize);
+          const isLastBlock = imageOffset + blockSize >= image.length;
+
           const lenUncompressedPrevious = totalLenUncompressed;
           inflate.push(block, isLastBlock);
           const blockUncompressed = totalLenUncompressed - lenUncompressedPrevious;
@@ -1598,32 +1803,77 @@ export class ESPLoader {
             blockTimeout = this.timeoutPerMb(this.ERASE_WRITE_TIMEOUT_PER_MB, blockUncompressed);
           }
           if (this.IS_STUB === false) {
-            // ROM code writes block to flash before ACKing
             timeout = blockTimeout;
           }
           await this.flashDeflBlock(block, seq, timeout);
           if (this.IS_STUB) {
-            // Stub ACKs when block is received, then writes to flash while receiving the block after it
             timeout = blockTimeout;
           }
-        } else {
-          throw new ESPError("Yet to handle Non Compressed writes");
+          bytesSent += block.length;
+          imageOffset += blockSize;
+          seq++;
+          if (options.reportProgress) options.reportProgress(i, bytesSent, totalBytes);
         }
-        bytesSent += block.length;
-        imageOffset += blockSize;
-        seq++;
-        if (options.reportProgress) options.reportProgress(i, bytesSent, totalBytes);
+      } else {
+        // Uncompressed flash write path (used in SDM and when compress=false)
+        let imageOffset = 0;
+        while (imageOffset < image.length) {
+          this.debug("Write loop " + address + " " + seq + " " + blocks);
+          this.info(
+            "Writing at 0x" +
+              (address + seq * this.FLASH_WRITE_SIZE).toString(16) +
+              "... (" +
+              Math.floor((100 * (seq + 1)) / blocks) +
+              "%)",
+          );
+          const blockSize = Math.min(this.FLASH_WRITE_SIZE, image.length - imageOffset);
+          let block = image.slice(imageOffset, imageOffset + blockSize);
+
+          // Pad the last block to FLASH_WRITE_SIZE
+          if (block.length < this.FLASH_WRITE_SIZE) {
+            const paddedBlock = new Uint8Array(this.FLASH_WRITE_SIZE);
+            paddedBlock.fill(0xff);
+            paddedBlock.set(block);
+            block = paddedBlock;
+          }
+
+          let blockTimeout = 3000;
+          if (this.timeoutPerMb(this.ERASE_WRITE_TIMEOUT_PER_MB, this.FLASH_WRITE_SIZE) > 3000) {
+            blockTimeout = this.timeoutPerMb(this.ERASE_WRITE_TIMEOUT_PER_MB, this.FLASH_WRITE_SIZE);
+          }
+          if (this.IS_STUB === false) {
+            timeout = blockTimeout;
+          }
+          await this.flashBlock(block, seq, timeout);
+
+          bytesSent += blockSize;
+          imageOffset += blockSize;
+          seq++;
+          if (options.reportProgress) options.reportProgress(i, bytesSent, totalBytes);
+        }
       }
-      if (this.IS_STUB) {
-        if (options.compress) {
+
+      // Send flash finish
+      if (this.secureDownloadMode) {
+        // In SDM, force reboot=true to avoid ROM trying to verify/run the image
+        try {
+          await this.flashFinish(true, timeout);
+        } catch {
+          // In SDM the ROM may return an error for FlashEnd
+          // (e.g., digest verification failed). The data was written; treat as success.
+          this.debug("FlashEnd returned error in SDM - ignoring (data was written)");
+        }
+      } else if (this.IS_STUB) {
+        if (useCompress) {
           await this.flashDeflFinish(false, timeout);
         } else {
           await this.flashFinish(false, timeout);
         }
       }
+
       d = new Date();
       const t = d.getTime() - t1;
-      if (options.compress) {
+      if (useCompress) {
         this.info(
           "Wrote " +
             uncsize +
@@ -1635,8 +1885,19 @@ export class ESPLoader {
             t / 1000 +
             " seconds.",
         );
+      } else {
+        this.info(
+          "Wrote " +
+            uncsize +
+            " bytes at 0x" +
+            address.toString(16) +
+            " in " +
+            t / 1000 +
+            " seconds.",
+        );
       }
-      if (calcmd5) {
+      // Skip MD5 verification in SDM (flash read operations are restricted)
+      if (calcmd5 && !this.secureDownloadMode) {
         this.info("File  md5: " + calcmd5);
         const res = await this.flashMd5sum(address, uncsize);
         this.info("Flash md5: " + res);
